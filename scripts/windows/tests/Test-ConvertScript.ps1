@@ -78,6 +78,13 @@ if mode == "bigout":
         f.write("converted from " + os.path.basename(src) + "\n")
     sys.exit(0)
 
+if mode == "tb":
+    # A long traceback whose last line is the cause, and which quotes the file path.
+    for i in range(40):
+        sys.stderr.write("  frame %d line\n" % i)
+    sys.stderr.write("ValueError: bad content in " + src + "\n")
+    sys.exit(1)
+
 if mode == "bigerr":
     # About 1 MB on stderr, then failure: the message is only in the log.
     sys.stderr.write("E" * (1024 * 1024) + " END-OF-STDERR")
@@ -495,6 +502,14 @@ $r = Invoke-Converter $src "fail"
 $log = Read-File $logFile
 Check ($log -match "private-report.docx")                            "9g log names the file"
 Check (-not ($log -match [regex]::Escape($dir)))                     "9g log does not contain the full folder path"
+
+$dir = New-Case "9k-cause"
+$src = Join-Path $dir "cause.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "tb"
+$logText = Read-File $logFile
+Check ($logText -match "ValueError: bad content")                   "9k the log keeps the cause, the last line of a long traceback"
+Check (-not ($logText -match [regex]::Escape($dir)))                 "9k the folder path quoted by the converter is not written to the log"
 
 $dir = New-Case "9h-race"
 $src = Join-Path $dir "report.docx"

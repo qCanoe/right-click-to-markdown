@@ -401,7 +401,11 @@ if (-not $written) {
     # The converter's own output is technical and may be long: it goes to the log, not to the user.
     # The log keeps one line of at most 300 characters, so document text is not copied in full.
     if (-not [string]::IsNullOrWhiteSpace($lastStdErr)) {
-        $oneLine = ($lastStdErr -replace "\s+", " ").Trim()
+        # The cause of a Python error is its LAST non-empty line; the start is the traceback frames.
+        $lastLine = @($lastStdErr -split "`r?`n" | Where-Object { $_.Trim() -ne "" }) | Select-Object -Last 1
+        $oneLine = ([string]$lastLine).Trim()
+        # Paths in the message would reveal the user's folder: write the folder as <folder> instead.
+        $oneLine = [regex]::Replace($oneLine, [regex]::Escape($outputDir), "<folder>", "IgnoreCase")
         if ($oneLine.Length -gt 300) { $oneLine = $oneLine.Substring(0, 297) + "..." }
         Write-DiagnosticLog ("Converter output for '" + $inputName + "': " + $oneLine)
     }
