@@ -146,6 +146,10 @@ function New-Case([string]$Name) {
 }
 
 function Write-File([string]$Path, [string]$Text) {
+    $parent = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
     [IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
 }
 
@@ -440,27 +444,42 @@ $r = Invoke-Converter $src "ok"
 Check ($r.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $dir ($stem + ".md")))) "9a names with [ ] # & ' % and `$ convert"
 
 $dir = New-Case "9b-long"
-$deep = $dir
-for ($i = 0; $i -lt 5; $i++) {
-    $deep = Join-Path $deep ("segment-" + ("x" * 50))
-    New-Item -ItemType Directory -Force -Path $deep | Out-Null
+$long9bReady = $false
+try {
+    $deep = $dir
+    for ($i = 0; $i -lt 5; $i++) {
+        $deep = Join-Path $deep ("segment-" + ("x" * 50))
+        New-Item -ItemType Directory -Force -Path $deep -ErrorAction Stop | Out-Null
+    }
+    $src = Join-Path $deep "long-report.docx"
+    Write-File $src "source"
+    $long9bReady = $true
+} catch {
+    Skip "9b long path conversion" ("Host cannot create the long-path test input: " + $_.Exception.Message)
 }
-$src = Join-Path $deep "long-report.docx"
-Write-File $src "source"
-$r = Invoke-Converter $src "ok"
-Check (($r.Code -eq 0) -or ($r.Code -eq 1 -and $r.Text -match "longer than Windows allows")) ("9b path of " + $src.Length + " characters: converted, or refused with the long-path explanation")
+if ($long9bReady) {
+    $r = Invoke-Converter $src "ok"
+    Check (($r.Code -eq 0) -or ($r.Code -eq 1 -and $r.Text -match "longer than Windows allows")) ("9b path of " + $src.Length + " characters: converted, or refused with the long-path explanation")
+}
 
 $dir = New-Case "9c-long-fail"
-$deep = $dir
-for ($i = 0; $i -lt 5; $i++) {
-    $deep = Join-Path $deep ("segment-" + ("y" * 50))
-    New-Item -ItemType Directory -Force -Path $deep | Out-Null
+$long9cReady = $false
+try {
+    $deep = $dir
+    for ($i = 0; $i -lt 5; $i++) {
+        $deep = Join-Path $deep ("segment-" + ("y" * 50))
+        New-Item -ItemType Directory -Force -Path $deep -ErrorAction Stop | Out-Null
+    }
+    $src = Join-Path $deep "long-fail.docx"
+    Write-File $src "source"
+    $long9cReady = $true
+} catch {
+    Skip "9c long path failure handling" ("Host cannot create the long-path test input: " + $_.Exception.Message)
 }
-$src = Join-Path $deep "long-fail.docx"
-Write-File $src "source"
-$r = Invoke-Converter $src "fail"
-Check ($r.Code -eq 1 -and $r.Text -match "longer than Windows allows") "9c long path and a failing converter: the long-path hint is shown"
-
+if ($long9cReady) {
+    $r = Invoke-Converter $src "fail"
+    Check ($r.Code -eq 1 -and $r.Text -match "longer than Windows allows") "9c long path and a failing converter: the long-path hint is shown"
+}
 $dir = New-Case "9d-missing"
 $r = Invoke-Converter (Join-Path $dir "does-not-exist.docx") "ok"
 Check ($r.Code -eq 1 -and $r.Text -match "Input file not found")    "9d missing input file: clear message, exit 1"
@@ -565,9 +584,11 @@ if (-not $isWindowsHost) {
     $lockSrc = Join-Path $lockDir "report.docx"
     Write-File $lockSrc "source"
     $user = $env:USERNAME
-    & icacls $lockDir /deny ("${user}:(W,AD)") | Out-Null
+    $sid9 = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $lockDir /deny "*${sid9}:(W,AD)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls deny failed: $LASTEXITCODE" }
     $r = Invoke-Converter $lockSrc "ok"
-    & icacls $lockDir /remove:d $user | Out-Null
+    & icacls $lockDir /remove:d "*$sid9" | Out-Null
     Check ($r.Code -eq 1 -and $r.Text -match "not writable")          "9i read-only output folder (deny ACL): clear message, exit 1"
 }
 
@@ -593,3 +614,4 @@ Write-Output ""
 Write-Output ("Summary ($psLabel): Passed: " + $script:Passed + "  Failed: " + $script:Failed + "  Skipped: " + $script:Skipped)
 if ($script:Failed -gt 0) { exit 1 }
 exit 0
+
