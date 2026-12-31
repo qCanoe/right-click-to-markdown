@@ -144,7 +144,7 @@ Messages are short. Technical detail is written to a log file, not shown in the 
 
 To write the log somewhere else, set `MARKITDOWN_LOG_DIR` the same way as the time limit.
 
-**What the log contains:** the time, the **file name** (not the folder), the exit code, and at most one line of the converter's output, truncated to 300 characters. That line can occasionally include text from the document, so treat the log as private.
+**What the log contains:** the time, the **file name** (not the folder), the exit code, and the **last line** of the converter's error output, which states the cause. Folder paths in that line are written as `<folder>`, and the line is truncated to 300 characters. The cause line can occasionally include text from the document, so treat the log as private.
 
 ---
 
