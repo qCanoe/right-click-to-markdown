@@ -7,6 +7,12 @@ $ErrorActionPreference = "Stop"
 function Show-ErrorMessage {
     param([string]$Message)
 
+    # Test seam: automated tests set MARKITDOWN_CONTEXT_NO_UI=1 to get the message on stderr instead of a modal dialog.
+    if ($env:MARKITDOWN_CONTEXT_NO_UI -eq "1") {
+        [Console]::Error.WriteLine("MESSAGE: " + $Message)
+        return
+    }
+
     Add-Type -AssemblyName System.Windows.Forms | Out-Null
     [void][System.Windows.Forms.MessageBox]::Show(
         $Message,
@@ -69,9 +75,20 @@ catch {
     exit 1
 }
 
+if ([System.IO.Path]::GetExtension($inputPath).ToLowerInvariant() -eq ".md") {
+    Show-ErrorMessage "The file is already Markdown; nothing to convert:`n$inputPath"
+    exit 1
+}
+
 $outputDir = [System.IO.Path]::GetDirectoryName($inputPath)
 $outputBase = [System.IO.Path]::GetFileNameWithoutExtension($inputPath)
 $finalOutput = Join-Path $outputDir ($outputBase + ".md")
+# Never overwrite an existing file: pick "name (1).md", "name (2).md", ...
+$n = 1
+while (Test-Path -LiteralPath $finalOutput) {
+    $finalOutput = Join-Path $outputDir ("$outputBase ($n).md")
+    $n++
+}
 $tempOutput = Join-Path $outputDir ($outputBase + ".tmp-markitdown-" + [guid]::NewGuid().ToString("N") + ".md")
 
 $converted = $false
@@ -108,7 +125,8 @@ if (-not $converted) {
 }
 
 try {
-    Move-Item -LiteralPath $tempOutput -Destination $finalOutput -Force
+    # No -Force: fail rather than overwrite if the target appeared in the meantime.
+    Move-Item -LiteralPath $tempOutput -Destination $finalOutput -ErrorAction Stop
 }
 catch {
     Remove-Item -LiteralPath $tempOutput -ErrorAction SilentlyContinue

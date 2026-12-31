@@ -2,7 +2,7 @@
 
  [简体中文](README.zh-CN.md) | [English](README.md)
 
-在资源管理器中右键文件，选择 **Convert to Markdown (MarkItDown)**，会在**同目录**生成与源文件同名的 `.md` 文件。转换引擎来自 [MarkItDown](https://github.com/microsoft/markitdown)；本仓库在 `scripts/windows/` 中提供右键菜单安装与无控制台调用封装。
+在资源管理器中右键文件，选择 **Convert to Markdown (MarkItDown)**，会在**同目录**生成与源文件同名的 `.md` 文件。已存在的文件不会被覆盖，新文件会命名为 `name (1).md`、`name (2).md` 等；`.md` 文件不会被转换。转换引擎来自 [MarkItDown](https://github.com/microsoft/markitdown)；本仓库在 `scripts/windows/` 中提供右键菜单安装与无控制台调用封装。
 
 ---
 

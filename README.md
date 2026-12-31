@@ -3,7 +3,7 @@
 
 [简体中文](README.zh-CN.md) | [English](README.md)
 
-Right-click a file in File Explorer and choose **Convert to Markdown (MarkItDown)** to create a `.md` file **in the same folder**, with the same base name. Conversion is powered by [MarkItDown](https://github.com/microsoft/markitdown). This repository adds installer scripts under `scripts/windows/` and a no-console launcher.
+Right-click a file in File Explorer and choose **Convert to Markdown (MarkItDown)** to create a `.md` file **in the same folder**, with the same base name. An existing file is never overwritten: the new file is named `name (1).md`, `name (2).md`, and so on. A `.md` file is not converted. Conversion is powered by [MarkItDown](https://github.com/microsoft/markitdown). This repository adds installer scripts under `scripts/windows/` and a no-console launcher.
 
 ---
 
