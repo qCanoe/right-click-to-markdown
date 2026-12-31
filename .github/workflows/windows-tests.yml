@@ -1,0 +1,85 @@
+name: windows-tests
+
+# Runs the context-menu converter tests on Windows, in Windows PowerShell 5.1 and in PowerShell 7.
+# Any failing check fails the job.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  convert-script:
+    name: Converter tests (PowerShell ${{ matrix.version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "5.1"
+            shell: powershell
+          - version: "7"
+            shell: pwsh
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+        working-directory: scripts/windows/tests
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MarkItDown with all optional extras
+        shell: pwsh
+        working-directory: .
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "markitdown[all]"
+          python -m markitdown --version
+
+      - name: Show the PowerShell version
+        run: $PSVersionTable | Out-String
+
+      - name: Fake-package suite (all checks)
+        run: |
+          .\Test-ConvertScript.ps1 *>&1 | Tee-Object -FilePath suite-fake.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Real-file suite (sample documents)
+        run: |
+          .\Test-ConvertScript.ps1 -UseRealMarkItDown *>&1 | Tee-Object -FilePath suite-real.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Results
+        if: always()
+        shell: pwsh
+        working-directory: scripts/windows/tests
+        run: |
+          $lines = @()
+          foreach ($file in @("suite-fake.txt", "suite-real.txt")) {
+            if (Test-Path -LiteralPath $file) {
+              $lines += "### " + $file
+              $lines += '```'
+              $lines += Select-String -LiteralPath $file -Pattern '^(PASS|FAIL|SKIP|Summary)' | ForEach-Object { $_.Line }
+              $lines += '```'
+            } else {
+              $lines += "### " + $file + " (not produced)"
+            }
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $lines | ForEach-Object { Write-Output $_ }
+
+      - name: Upload the full output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: converter-tests-powershell-${{ matrix.version }}
+          path: scripts/windows/tests/suite-*.txt
+          if-no-files-found: warn

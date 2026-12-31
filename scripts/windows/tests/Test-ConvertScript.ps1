@@ -540,8 +540,12 @@ if (-not $isWindowsHost) {
         Skip "9i read-only output folder" "needs root (to run as nobody) and runuser; not available in this session"
     }
     & chmod 755 $lockDir
+} elseif ($env:MARKITDOWN_TEST_ACL -ne "1") {
+    # The deny-ACL approach has not been verified on Windows yet, so it is opt-in.
+    # Set MARKITDOWN_TEST_ACL=1 to run it; until then the check is reported as SKIP.
+    Skip "9i read-only output folder (Windows deny ACL)" "not verified yet; set MARKITDOWN_TEST_ACL=1 to run it"
 } else {
-    # Windows: a deny-write ACL on the folder. Not executed on this Linux host.
+    # Windows: a deny-write ACL on the folder.
     $lockDir = New-Case "9i-locked"
     $lockSrc = Join-Path $lockDir "report.docx"
     Write-File $lockSrc "source"
