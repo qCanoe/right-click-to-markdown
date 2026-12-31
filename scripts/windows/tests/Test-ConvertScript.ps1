@@ -10,6 +10,12 @@
 #        pwsh.exe       -NoProfile -ExecutionPolicy Bypass -File Test-ConvertScript.ps1
 # Exit code: 0 when all checks pass, 1 otherwise.
 
+param(
+    # Without this switch the suite uses a FAKE markitdown package (all checks).
+    # With it, only the real-file checks run, against the markitdown installed for `python`.
+    [switch]$UseRealMarkItDown
+)
+
 $ErrorActionPreference = "Stop"
 
 $here      = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -64,6 +70,20 @@ if mode == "bothbig":
     sys.stderr.flush()
     sys.exit(1)
 
+if mode == "bigout":
+    # About 1 MB on stdout, then a valid output file: must still convert.
+    sys.stdout.write("O" * (1024 * 1024))
+    sys.stdout.flush()
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write("converted from " + os.path.basename(src) + "\n")
+    sys.exit(0)
+
+if mode == "bigerr":
+    # About 1 MB on stderr, then failure: the message is only in the log.
+    sys.stderr.write("E" * (1024 * 1024) + " END-OF-STDERR")
+    sys.stderr.flush()
+    sys.exit(1)
+
 if mode == "hang":
     with open(dst, "w", encoding="utf-8") as f:
         f.write("partial")
@@ -87,7 +107,11 @@ with open(dst, "w", encoding="utf-8") as f:
     f.write("converted from " + os.path.basename(src) + "\n")
 '@)
 
-$env:PYTHONPATH                  = Join-Path $root "lib"
+if ($UseRealMarkItDown) {
+    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+} else {
+    $env:PYTHONPATH = Join-Path $root "lib"
+}
 $env:MARKITDOWN_CONTEXT_NO_UI    = "1"
 $env:MARKITDOWN_LOG_DIR          = Join-Path $root "logs"
 $env:FAKE_MD_MODE                = "ok"
@@ -168,7 +192,68 @@ function Invoke-Converter([string]$InputPath, [string]$Mode = "ok") {
 Write-Output ("Converter : " + $converter)
 Write-Output ("Host      : " + $psLabel)
 Write-Output ("Python    : " + ((& python -c "import sys; print(sys.version.split()[0])" 2>$null) -join ""))
+Write-Output ("Mode      : " + $(if ($UseRealMarkItDown) { "REAL markitdown (sample files)" } else { "FAKE markitdown package (all checks)" }))
 Write-Output ""
+
+# ---------------------------------------------------------------------------
+# Real-file mode: real conversions of the sample files in the repository
+# ---------------------------------------------------------------------------
+if ($UseRealMarkItDown) {
+    # tests -> windows -> scripts -> repository root
+    $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))
+    $samples = (Resolve-Path -LiteralPath (Join-Path $repoRoot "packages\markitdown\tests\test_files")).Path
+
+    $dir = New-Case "R1-pdf"
+    $src = Join-Path $dir "Annual Report 2026.pdf"
+    Copy-Item -LiteralPath (Join-Path $samples "test.pdf") -Destination $src
+    $r = Invoke-Converter $src "real"
+    $out = Join-Path $dir "Annual Report 2026.md"
+    Check ($r.Code -eq 0 -and (Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) "R1 real PDF converts to non-empty Markdown"
+
+    $dir = New-Case "R2-docx"
+    $src = Join-Path $dir "Word file.docx"
+    Copy-Item -LiteralPath (Join-Path $samples "test.docx") -Destination $src
+    $r = Invoke-Converter $src "real"
+    Check ($r.Code -eq 0 -and (Get-Item -LiteralPath (Join-Path $dir "Word file.md")).Length -gt 0) "R2 real Word converts to non-empty Markdown"
+
+    $dir = New-Case "R3-xlsx"
+    $src = Join-Path $dir "Sheet data.xlsx"
+    Copy-Item -LiteralPath (Join-Path $samples "test.xlsx") -Destination $src
+    $r = Invoke-Converter $src "real"
+    Check ($r.Code -eq 0 -and (Get-Item -LiteralPath (Join-Path $dir "Sheet data.md")).Length -gt 0) "R3 real Excel converts to non-empty Markdown"
+
+    $dir = New-Case "R4-pptx"
+    $src = Join-Path $dir "Slides.pptx"
+    Copy-Item -LiteralPath (Join-Path $samples "test.pptx") -Destination $src
+    $r = Invoke-Converter $src "real"
+    Check ($r.Code -eq 0 -and (Get-Item -LiteralPath (Join-Path $dir "Slides.md")).Length -gt 0) "R4 real PowerPoint converts to non-empty Markdown"
+
+    $dir = New-Case "R5-image"
+    $src = Join-Path $dir "photo.jpg"
+    Copy-Item -LiteralPath (Join-Path $samples "test.jpg") -Destination $src
+    $r = Invoke-Converter $src "real"
+    Check ($r.Code -eq 1 -and $r.Text -match "empty file" -and -not (Test-Path -LiteralPath (Join-Path $dir "photo.md"))) "R5 real image with no text: refused as an empty result, no .md written"
+    Check ((Get-TempCount $dir) -eq 0)                                  "R5 image: no temporary file left behind"
+
+    $dir = New-Case "R6-arabic-name"
+    $src = Join-Path $dir ("تقرير الربع الأول " + "2026.docx")
+    Copy-Item -LiteralPath (Join-Path $samples "test.docx") -Destination $src
+    $r = Invoke-Converter $src "real"
+    Check ($r.Code -eq 0 -and (Test-Path -LiteralPath ($src -replace "\.docx$", ".md"))) "R6 real conversion of an Arabic file name"
+
+    $dir = New-Case "R7-existing"
+    $src = Join-Path $dir "Word file.docx"
+    Copy-Item -LiteralPath (Join-Path $samples "test.docx") -Destination $src
+    Write-File (Join-Path $dir "Word file.md") "EXISTING"
+    $r = Invoke-Converter $src "real"
+    Check ((Read-File (Join-Path $dir "Word file.md")) -eq "EXISTING" -and $r.Code -eq 0 -and (Get-Item -LiteralPath (Join-Path $dir "Word file (1).md")).Length -gt 0) "R7 real conversion with an existing .md keeps it and writes (1)"
+
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Output ""
+    Write-Output ("Summary ($psLabel, real markitdown): Passed: " + $script:Passed + "  Failed: " + $script:Failed + "  Skipped: " + $script:Skipped)
+    if ($script:Failed -gt 0) { exit 1 }
+    exit 0
+}
 
 # ---------------------------------------------------------------------------
 # 1. Markdown input is refused
@@ -264,6 +349,19 @@ $r = Invoke-Converter $src "bothbig"
 Check (-not $r.TimedOut -and $r.Code -eq 1)                         "8b 1 MB stdout + 1 MB stderr: completes without a pipe deadlock"
 Check ($r.Text -match "fake failure" -or $r.Text -match "Conversion failed") "8b large output: failure still reported"
 Check ((Get-TempCount $dir) -eq 0)                                  "8b large output: no temporary file left behind"
+
+$dir = New-Case "8h-bigout"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "bigout"
+Check ($r.Code -eq 0 -and -not $r.TimedOut -and (Test-Path -LiteralPath (Join-Path $dir "report.md"))) "8h 1 MB on stdout alone: converts normally"
+
+$dir = New-Case "8i-bigerr"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "bigerr"
+Check (-not $r.TimedOut -and $r.Code -eq 1 -and (Read-File $logFile) -match "Conversion failed") "8i 1 MB on stderr alone: fails cleanly, no pipe deadlock"
+Check ((Read-File $logFile) -notmatch "E{2000}")                     "8i large stderr: the log keeps one short line, not the whole output"
 
 $dir = New-Case "8c-empty"
 $src = Join-Path $dir "report.docx"
@@ -461,6 +559,12 @@ Write-File (Join-Path $dir "report.md") "EXISTING"
 Write-File (Join-Path $dir "report (1).md") "EXISTING1"
 $r = Invoke-Converter $src "ok"
 Check ((Read-File (Join-Path $dir "report (2).md")).Trim() -eq "converted from report.docx") "9j with report.md and report (1).md present, output is report (2).md"
+
+# ---------------------------------------------------------------------------
+# 10. No temporary file left anywhere in the test folders
+# ---------------------------------------------------------------------------
+$leftTemp = @(Get-ChildItem -LiteralPath $root -Recurse -Force -Filter "*tmp-markitdown*" -ErrorAction SilentlyContinue)
+Check ($leftTemp.Count -eq 0) ("10a no temporary output left in any test folder (found " + $leftTemp.Count + ")")
 
 # ---------------------------------------------------------------------------
 # Cleanup and summary
