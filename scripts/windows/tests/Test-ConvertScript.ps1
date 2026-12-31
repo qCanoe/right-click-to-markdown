@@ -77,6 +77,12 @@ if mode == "hang-tree":
         f.write("partial")
     time.sleep(3600)
 
+race = os.environ.get("FAKE_MD_RACE_TARGET")
+if race:
+    # Another program creates the final name while the conversion is running.
+    with open(race, "w", encoding="utf-8") as f:
+        f.write("RACE")
+
 with open(dst, "w", encoding="utf-8") as f:
     f.write("converted from " + os.path.basename(src) + "\n")
 '@)
@@ -228,7 +234,8 @@ $src = Join-Path $dir "broken.pdf"
 Write-File $src "source"
 $r = Invoke-Converter $src "fail"
 Check ($r.Code -eq 1 -and $r.Text -match "Conversion failed")        "6a failing converter: exit 1 with 'Conversion failed'"
-Check ($r.Text -match "fake failure: unsupported content")            "6b converter's stderr shown in the message"
+Check ((Read-File $logFile) -match "fake failure")                    "6b converter's stderr written to the log, not the message"
+Check (-not ($r.Text -match "fake failure"))                           "6b the message shown to the user has no raw converter output"
 Check (-not (Test-Path -LiteralPath (Join-Path $dir "broken.md")))    "6c no output file after a failure"
 Check ((Get-TempCount $dir) -eq 0)                                    "6d temporary file removed after a failure"
 
@@ -314,6 +321,146 @@ $src = Join-Path $dir "second.docx"
 Write-File $src "source2"
 $r = Invoke-Converter $src "ok"
 Check ($r.Code -eq 0 -and (Read-File (Join-Path $dir "second.md")).Trim() -eq "converted from second.docx") "8g next conversion works after a timeout"
+
+# ---------------------------------------------------------------------------
+# 9. Paths, permissions, Python availability, messages, race conditions
+# ---------------------------------------------------------------------------
+$isWindowsHost = ($env:OS -eq "Windows_NT")
+
+$dir = New-Case "9a-special-chars"
+$stem = "report [draft] #1 & it's 100% `$x"
+$src = Join-Path $dir ($stem + ".docx")
+Write-File $src "source"
+$r = Invoke-Converter $src "ok"
+Check ($r.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $dir ($stem + ".md")))) "9a names with [ ] # & ' % and `$ convert"
+
+$dir = New-Case "9b-long"
+$deep = $dir
+for ($i = 0; $i -lt 5; $i++) {
+    $deep = Join-Path $deep ("segment-" + ("x" * 50))
+    New-Item -ItemType Directory -Force -Path $deep | Out-Null
+}
+$src = Join-Path $deep "long-report.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "ok"
+Check (($r.Code -eq 0) -or ($r.Code -eq 1 -and $r.Text -match "longer than Windows allows")) ("9b path of " + $src.Length + " characters: converted, or refused with the long-path explanation")
+
+$dir = New-Case "9c-long-fail"
+$deep = $dir
+for ($i = 0; $i -lt 5; $i++) {
+    $deep = Join-Path $deep ("segment-" + ("y" * 50))
+    New-Item -ItemType Directory -Force -Path $deep | Out-Null
+}
+$src = Join-Path $deep "long-fail.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "fail"
+Check ($r.Code -eq 1 -and $r.Text -match "longer than Windows allows") "9c long path and a failing converter: the long-path hint is shown"
+
+$dir = New-Case "9d-missing"
+$r = Invoke-Converter (Join-Path $dir "does-not-exist.docx") "ok"
+Check ($r.Code -eq 1 -and $r.Text -match "Input file not found")    "9d missing input file: clear message, exit 1"
+
+$dir = New-Case "9e-no-python"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$emptyPath = New-Case "9e-empty-path"
+$savedPath = $env:PATH
+$env:PATH = $emptyPath
+$r = Invoke-Converter $src "ok"
+$env:PATH = $savedPath
+Check ($r.Code -eq 1 -and $r.Text -match "Could not find")          "9e Python and markitdown missing from PATH: clear message"
+Check ((Get-TempCount $dir) -eq 0)                                   "9e missing Python: no temporary file left behind"
+
+$dir = New-Case "9f-python-fails"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$shimDir = New-Case "9f-shim"
+if ($isWindowsHost) {
+    [IO.File]::WriteAllText((Join-Path $shimDir "python.cmd"), "@echo off`r`necho boom 1>&2`r`nexit /b 1`r`n")
+} else {
+    $shimPath = Join-Path $shimDir "python"
+    [IO.File]::WriteAllText($shimPath, "#!/bin/sh`necho boom 1>&2`nexit 1`n")
+    & chmod +x $shimPath
+}
+$savedPath = $env:PATH
+$env:PATH = $shimDir + [IO.Path]::PathSeparator + $savedPath
+$r = Invoke-Converter $src "ok"
+$env:PATH = $savedPath
+Check ($r.Code -eq 1 -and $r.Text -match "Conversion failed")      "9f Python that fails to run: clear message, exit 1"
+Check (-not ($r.Text -match "boom"))                                 "9f the user message hides the technical output"
+Check ((Read-File $logFile) -match "boom")                           "9f the technical output is in the log"
+
+$dir = New-Case "9g-log-privacy"
+$src = Join-Path $dir "private-report.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "fail"
+$log = Read-File $logFile
+Check ($log -match "private-report.docx")                            "9g log names the file"
+Check (-not ($log -match [regex]::Escape($dir)))                     "9g log does not contain the full folder path"
+
+$dir = New-Case "9h-race"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$env:FAKE_MD_RACE_TARGET = Join-Path $dir "report.md"
+$r = Invoke-Converter $src "ok"
+Remove-Item Env:FAKE_MD_RACE_TARGET -ErrorAction SilentlyContinue
+Check ((Read-File (Join-Path $dir "report.md")) -eq "RACE")          "9h file created during conversion is not overwritten"
+Check ((Read-File (Join-Path $dir "report (1).md")).Trim() -eq "converted from report.docx") "9h conversion moves to the next free name, report (1).md"
+
+$dir = New-Case "9i-unwritable"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+if (-not $isWindowsHost) {
+    $lockDir = New-Case "9i-locked"
+    $lockSrc = Join-Path $lockDir "report.docx"
+    Write-File $lockSrc "source"
+    & chmod 555 $lockDir
+    # Run as an unprivileged user: root ignores folder permissions.
+    $isRoot = ((& id -u) -eq "0")
+    $runuser = $null
+    foreach ($candidate in @("/usr/sbin/runuser", "/sbin/runuser", "/usr/bin/runuser")) {
+        if (-not $runuser -and (Test-Path -LiteralPath $candidate)) { $runuser = $candidate }
+    }
+    if ($isRoot -and $runuser) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $runuser
+        $psi.Arguments = '-u nobody -- "' + $shell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $converter + '" -Path "' + $lockSrc + '"'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.RedirectStandardInput = $true
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        [void]$p.Start()
+        $outT = $p.StandardOutput.ReadToEndAsync(); $errT = $p.StandardError.ReadToEndAsync()
+        $finished = $p.WaitForExit(90000)
+        $text = $outT.Result + $errT.Result
+        Check ($finished -and $p.ExitCode -eq 1 -and $text -match "not writable") "9i read-only output folder (as an unprivileged user): clear message, exit 1"
+        Check (-not (Test-Path -LiteralPath (Join-Path $lockDir "report.md")) -and @(Get-ChildItem -LiteralPath $lockDir -Filter "*tmp-markitdown*").Count -eq 0) "9i read-only folder: nothing written"
+        $p.Dispose()
+    } else {
+        Skip "9i read-only output folder" "needs root (to run as nobody) and runuser; not available in this session"
+    }
+    & chmod 755 $lockDir
+} else {
+    # Windows: a deny-write ACL on the folder. Not executed on this Linux host.
+    $lockDir = New-Case "9i-locked"
+    $lockSrc = Join-Path $lockDir "report.docx"
+    Write-File $lockSrc "source"
+    $user = $env:USERNAME
+    & icacls $lockDir /deny ("${user}:(W,AD)") | Out-Null
+    $r = Invoke-Converter $lockSrc "ok"
+    & icacls $lockDir /remove:d $user | Out-Null
+    Check ($r.Code -eq 1 -and $r.Text -match "not writable")          "9i read-only output folder (deny ACL): clear message, exit 1"
+}
+
+$dir = New-Case "9j-reserved-name"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+Write-File (Join-Path $dir "report.md") "EXISTING"
+Write-File (Join-Path $dir "report (1).md") "EXISTING1"
+$r = Invoke-Converter $src "ok"
+Check ((Read-File (Join-Path $dir "report (2).md")).Trim() -eq "converted from report.docx") "9j with report.md and report (1).md present, output is report (2).md"
 
 # ---------------------------------------------------------------------------
 # Cleanup and summary

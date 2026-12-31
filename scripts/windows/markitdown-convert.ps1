@@ -137,6 +137,33 @@ function Remove-TempFile {
     }
 }
 
+function New-ReservedTempFile {
+    param([string]$Path)
+
+    # CreateNew fails if the name is already taken, and fails when the folder cannot be written to.
+    # Creating the temporary file first checks writability before any conversion runs.
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $stream.Dispose()
+}
+
+# Output names: "name.md", then "name (1).md", "name (2).md", ...
+$script:OutputNumber = -1
+function Get-NextFreeOutputPath {
+    param([string]$Dir, [string]$Base)
+
+    while ($true) {
+        $script:OutputNumber++
+        if ($script:OutputNumber -gt 9999) { throw "No free output name was found." }
+        if ($script:OutputNumber -eq 0) {
+            $name = $Base + ".md"
+        } else {
+            $name = $Base + " (" + $script:OutputNumber + ").md"
+        }
+        $candidate = Join-Path $Dir $name
+        if (-not (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+}
+
 function Invoke-ConsoleToolNoWindow {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -208,6 +235,13 @@ function Invoke-ConsoleToolNoWindow {
     }
 }
 
+# Last resort for an error nothing else handled: a plain message for the user, the technical detail in the log.
+trap {
+    Write-DiagnosticLog ("Unexpected error (" + $_.Exception.GetType().FullName + ") at line " + $_.InvocationInfo.ScriptLineNumber)
+    Show-ErrorMessage ("MarkItDown could not finish this conversion.`n`nDetails were written to:`n" + (Get-LogPathForMessage))
+    exit 1
+}
+
 if (-not $Path) {
     Show-ErrorMessage "No input file was passed to the context-menu script."
     exit 1
@@ -241,14 +275,18 @@ if ([System.IO.Path]::GetExtension($inputPath).ToLowerInvariant() -eq ".md") {
 
 $outputDir = [System.IO.Path]::GetDirectoryName($inputPath)
 $outputBase = [System.IO.Path]::GetFileNameWithoutExtension($inputPath)
-$finalOutput = Join-Path $outputDir ($outputBase + ".md")
-# Never overwrite an existing file: pick "name (1).md", "name (2).md", ...
-$n = 1
-while (Test-Path -LiteralPath $finalOutput) {
-    $finalOutput = Join-Path $outputDir ("$outputBase ($n).md")
-    $n++
-}
+# Never overwrite an existing file: the first free name is "name.md", then "name (1).md", "name (2).md", ...
+$finalOutput = Get-NextFreeOutputPath -Dir $outputDir -Base $outputBase
 $tempOutput = Join-Path $outputDir ($outputBase + ".tmp-markitdown-" + [guid]::NewGuid().ToString("N") + ".md")
+
+try {
+    New-ReservedTempFile -Path $tempOutput
+}
+catch {
+    Write-DiagnosticLog ("Output folder not writable (" + $_.Exception.GetType().FullName + ")")
+    Show-ErrorMessage ("The output folder is not writable, so nothing was converted:`n$outputDir`n`nDetails were written to:`n" + (Get-LogPathForMessage))
+    exit 1
+}
 
 $timeoutMs = Get-ConversionTimeoutMs
 $timeoutSeconds = [int]($timeoutMs / 1000)
@@ -315,13 +353,25 @@ try {
     }
 
     if ($converted) {
-        try {
-            # No -Force: fail rather than overwrite if the target appeared in the meantime.
-            Move-Item -LiteralPath $tempOutput -Destination $finalOutput -ErrorAction Stop
-            $written = $true
+        # No -Force: Move-Item refuses to replace an existing file. If another program took the name
+        # after the check, the next free name is used instead.
+        for ($moveTry = 0; $moveTry -lt 50 -and -not $written; $moveTry++) {
+            try {
+                Move-Item -LiteralPath $tempOutput -Destination $finalOutput -ErrorAction Stop
+                $written = $true
+            }
+            catch {
+                Write-DiagnosticLog ("Move attempt " + ($moveTry + 1) + " failed (" + $_.Exception.GetType().FullName + ")")
+                if (Test-Path -LiteralPath $finalOutput) {
+                    $finalOutput = Get-NextFreeOutputPath -Dir $outputDir -Base $outputBase
+                }
+                else {
+                    break
+                }
+            }
         }
-        catch {
-            Show-ErrorMessage ("Could not write output file:`n$finalOutput`n`n" + $_.Exception.Message)
+        if (-not $written) {
+            Show-ErrorMessage ("Could not write the output file. Nothing was replaced.`n$inputPath`n`nDetails were written to:`n" + (Get-LogPathForMessage))
             exit 1
         }
     }
@@ -348,14 +398,19 @@ if (-not $written) {
         exit 1
     }
 
-    $detail = ""
+    # The converter's own output is technical and may be long: it goes to the log, not to the user.
+    # The log keeps one line of at most 300 characters, so document text is not copied in full.
     if (-not [string]::IsNullOrWhiteSpace($lastStdErr)) {
-        $snippet = $lastStdErr.Trim()
-        # Keep the END of the message: tool errors usually put the actual cause last.
-        if ($snippet.Length -gt 900) { $snippet = "..." + $snippet.Substring($snippet.Length - 897) }
-        $detail = "`n`n" + $snippet
+        $oneLine = ($lastStdErr -replace "\s+", " ").Trim()
+        if ($oneLine.Length -gt 300) { $oneLine = $oneLine.Substring(0, 297) + "..." }
+        Write-DiagnosticLog ("Converter output for '" + $inputName + "': " + $oneLine)
     }
     Write-DiagnosticLog ("Conversion failed for '" + $inputName + "' exit=" + $lastExitCode)
-    Show-ErrorMessage ("Conversion failed for:`n$inputPath" + $detail)
+
+    $hint = ""
+    if ($tempOutput.Length -gt 259) {
+        $hint = "`n`nThe file path is longer than Windows allows by default. Move the file to a shorter folder, or enable long paths in Windows."
+    }
+    Show-ErrorMessage ("Conversion failed for:`n$inputPath" + $hint + "`n`nDetails were written to:`n" + (Get-LogPathForMessage))
     exit 1
 }
