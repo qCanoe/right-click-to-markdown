@@ -32,6 +32,7 @@ New-Item -ItemType Directory -Force -Path $pkg | Out-Null
 [IO.File]::WriteAllText((Join-Path $pkg "__init__.py"), "")
 [IO.File]::WriteAllText((Join-Path $pkg "__main__.py"), @'
 import os, sys
+import subprocess, time
 
 args = sys.argv[1:]
 src = args[0]
@@ -41,6 +42,40 @@ mode = os.environ.get("FAKE_MD_MODE", "ok")
 if mode == "fail":
     sys.stderr.write("fake failure: unsupported content")
     sys.exit(1)
+
+if mode == "prompt":
+    # Interactive prompt: with an open, unanswered stdin this blocks forever.
+    # With stdin closed it raises EOFError at once and the run fails fast.
+    try:
+        input("Install missing dependency? [y/N] ")
+        sys.exit(0)
+    except EOFError:
+        sys.stderr.write("fake prompt: no input")
+        sys.exit(1)
+
+if mode == "empty":
+    open(dst, "w").close()
+    sys.exit(0)
+
+if mode == "bothbig":
+    sys.stdout.write("O" * (1024 * 1024))
+    sys.stdout.flush()
+    sys.stderr.write("E" * (1024 * 1024))
+    sys.stderr.flush()
+    sys.exit(1)
+
+if mode == "hang":
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write("partial")
+    time.sleep(3600)
+
+if mode == "hang-tree":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
+    with open(os.environ["FAKE_MD_CHILDPIDFILE"], "w") as f:
+        f.write(str(child.pid))
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write("partial")
+    time.sleep(3600)
 
 with open(dst, "w", encoding="utf-8") as f:
     f.write("converted from " + os.path.basename(src) + "\n")
@@ -54,10 +89,17 @@ $logFile                         = Join-Path $env:MARKITDOWN_LOG_DIR "convert.lo
 
 $script:Passed = 0
 $script:Failed = 0
+$script:Skipped = 0
 
 function Check([bool]$Condition, [string]$Name) {
     if ($Condition) { $script:Passed++; Write-Output ("PASS  " + $Name) }
     else            { $script:Failed++; Write-Output ("FAIL  " + $Name) }
+}
+
+# A check that could not run on this host. It is reported, never counted as a pass.
+function Skip([string]$Name, [string]$Reason) {
+    $script:Skipped++
+    Write-Output ("SKIP  " + $Name + " - " + $Reason)
 }
 
 function New-Case([string]$Name) {
@@ -71,6 +113,8 @@ function Write-File([string]$Path, [string]$Text) {
 }
 
 function Read-File([string]$Path) {
+    # A missing file reads as empty, so a check on it fails cleanly instead of stopping the suite.
+    if (-not (Test-Path -LiteralPath $Path)) { return "" }
     return [IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
 }
 
@@ -92,23 +136,27 @@ function Invoke-Converter([string]$InputPath, [string]$Mode = "ok") {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    # Stdin is an open pipe that is never written to: the same situation as an unanswered prompt.
+    $psi.RedirectStandardInput = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
     [void]$p.Start()
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
-    $finished = $p.WaitForExit(60000)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $finished = $p.WaitForExit(90000)
     if (-not $finished) {
         $p.Kill()
         $p.WaitForExit()
         $p.Dispose()
-        return [pscustomobject]@{ Code = -1; TimedOut = $true; Text = "" }
+        return [pscustomobject]@{ Code = -1; TimedOut = $true; Text = ""; Seconds = $sw.Elapsed.TotalSeconds }
     }
     $p.WaitForExit()
-    $text = $outTask.Result + $errTask.Result
+    $text = ""
+    try { $text = $outTask.Result + $errTask.Result } catch { $text = "" }
     $code = $p.ExitCode
     $p.Dispose()
-    return [pscustomobject]@{ Code = $code; TimedOut = $false; Text = $text }
+    return [pscustomobject]@{ Code = $code; TimedOut = $false; Text = $text; Seconds = $sw.Elapsed.TotalSeconds }
 }
 
 Write-Output ("Converter : " + $converter)
@@ -191,10 +239,87 @@ $r = Invoke-Converter 'C:\tmp\bad"name.docx' "ok"
 Check ($r.Code -eq 1 -and $r.Text -match "double-quote")             "7a path with a double quote refused"
 
 # ---------------------------------------------------------------------------
+# 8. Reliability: prompts, pipes, empty output, time limit, process tree
+# ---------------------------------------------------------------------------
+Remove-Item Env:MARKITDOWN_TIMEOUT_SECONDS -ErrorAction SilentlyContinue
+
+$dir = New-Case "8a-prompt"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "prompt"
+Check (-not $r.TimedOut -and $r.Seconds -lt 30 -and $r.Code -eq 1) "8a interactive prompt: fails fast instead of waiting for input"
+Check ((Get-TempCount $dir) -eq 0)                                  "8a prompt: no temporary file left behind"
+
+$dir = New-Case "8b-bothbig"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$r = Invoke-Converter $src "bothbig"
+Check (-not $r.TimedOut -and $r.Code -eq 1)                         "8b 1 MB stdout + 1 MB stderr: completes without a pipe deadlock"
+Check ($r.Text -match "fake failure" -or $r.Text -match "Conversion failed") "8b large output: failure still reported"
+Check ((Get-TempCount $dir) -eq 0)                                  "8b large output: no temporary file left behind"
+
+$dir = New-Case "8c-empty"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+Write-File (Join-Path $dir "report.md") "EXISTING"
+$r = Invoke-Converter $src "empty"
+Check ($r.Code -eq 1 -and $r.Text -match "empty")                   "8c empty output file: treated as a failure"
+Check (-not (Test-Path -LiteralPath (Join-Path $dir "report (1).md"))) "8c empty output: no new .md written"
+Check ((Read-File (Join-Path $dir "report.md")) -eq "EXISTING")     "8c empty output: existing report.md unchanged"
+Check ((Get-TempCount $dir) -eq 0)                                  "8c empty output: temporary file removed"
+
+$dir = New-Case "8d-timeout"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+Write-File (Join-Path $dir "report.md") "EXISTING"
+$env:MARKITDOWN_TIMEOUT_SECONDS = "3"
+$r = Invoke-Converter $src "hang"
+Remove-Item Env:MARKITDOWN_TIMEOUT_SECONDS -ErrorAction SilentlyContinue
+Check (-not $r.TimedOut -and $r.Code -eq 1 -and $r.Text -match "did not finish within 3 seconds") "8d 3 s limit: stopped with the time-limit message"
+Check ($r.Seconds -lt 30)                                           ("8d 3 s limit: returned in bounded time (" + [math]::Round($r.Seconds,1) + " s)")
+Check ((Get-TempCount $dir) -eq 0)                                  "8d timeout: temporary file removed"
+Check ((Read-File (Join-Path $dir "report.md")) -eq "EXISTING" -and (Read-File $src) -eq "source") "8d timeout: existing output and source unchanged"
+Check ((Read-File $logFile) -match "Timed out after 3s")            "8d timeout: event written to the log"
+
+$dir = New-Case "8e-tree"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$childFile = Join-Path $dir "child.pid"
+$env:FAKE_MD_CHILDPIDFILE = $childFile
+$env:MARKITDOWN_TIMEOUT_SECONDS = "3"
+$r = Invoke-Converter $src "hang-tree"
+Remove-Item Env:MARKITDOWN_TIMEOUT_SECONDS, Env:FAKE_MD_CHILDPIDFILE -ErrorAction SilentlyContinue
+Check (-not $r.TimedOut -and $r.Code -eq 1)                         "8e process with a child: converter returns"
+$childId = 0
+if (Test-Path -LiteralPath $childFile) { $childId = [int](Read-File $childFile) }
+if ($env:OS -eq "Windows_NT") {
+    Check ($childId -gt 0 -and -not (Get-Process -Id $childId -ErrorAction SilentlyContinue)) "8e child process ended with the tree (taskkill /T /F)"
+} else {
+    # Outside Windows only the parent is stopped; the child is ended here so no process is left behind.
+    if ($childId -gt 0) { Stop-Process -Id $childId -Force -ErrorAction SilentlyContinue }
+    Skip "8e child process ended with the tree" "not verifiable outside Windows (only the parent is stopped here)"
+}
+
+$dir = New-Case "8f-badtimeout"
+$src = Join-Path $dir "report.docx"
+Write-File $src "source"
+$env:MARKITDOWN_TIMEOUT_SECONDS = "abc"
+$r = Invoke-Converter $src "ok"
+Remove-Item Env:MARKITDOWN_TIMEOUT_SECONDS -ErrorAction SilentlyContinue
+Check ($r.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $dir "report.md"))) "8f invalid MARKITDOWN_TIMEOUT_SECONDS: default limit used, conversion succeeds"
+Check ((Read-File $logFile) -match "Ignored MARKITDOWN_TIMEOUT_SECONDS") "8f invalid timeout value written to the log"
+
+$dir = New-Case "8g-after-timeout"
+$src = Join-Path $dir "second.docx"
+Write-File $src "source2"
+$r = Invoke-Converter $src "ok"
+Check ($r.Code -eq 0 -and (Read-File (Join-Path $dir "second.md")).Trim() -eq "converted from second.docx") "8g next conversion works after a timeout"
+
+# ---------------------------------------------------------------------------
 # Cleanup and summary
 # ---------------------------------------------------------------------------
 Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output ""
-Write-Output ("Summary ($psLabel): Passed: " + $script:Passed + "  Failed: " + $script:Failed)
+Write-Output ("Summary ($psLabel): Passed: " + $script:Passed + "  Failed: " + $script:Failed + "  Skipped: " + $script:Skipped)
 if ($script:Failed -gt 0) { exit 1 }
 exit 0
